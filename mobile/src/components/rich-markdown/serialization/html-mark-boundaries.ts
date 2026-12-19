@@ -15,11 +15,15 @@ const M_CLOSE = 1
 const M_FIRST = 3
 const M_LAST = 4
 
+function explicitLinkLabel(link: string): string {
+  return oddBsAt(link, link.length) ? `${link.slice(0, -1)}&#92;` : link
+}
+
 // A bare URL as `[url](url)`. Its trailing punctuation stays out of the address, and literal now that no URL holds it.
 function explicitLink(url: string): string {
   const link = url.slice(0, bareUrlLinkEnd(url))
   const tail = url.slice(link.length).replace(/[*_~]/g, (c) => `&#${c.charCodeAt(0)};`)
-  return `[${link}](${link})${tail}`
+  return `[${explicitLinkLabel(link)}](${link})${tail}`
 }
 
 // Single O(N) finalizer over emitted parts: resolves preserved `_` marks, coalesces touching identical
@@ -27,9 +31,12 @@ function explicitLink(url: string): string {
 export function finalizeMarks(
   parts: string[],
   partKinds: number[],
-  marks: number[],
+  marks: number[] | null,
   hasPreservedUnder: boolean
 ): void {
+  if (!marks) {
+    return
+  }
   const n = parts.length
   const markCount = marks.length
   const markAt = new Int32Array(n).fill(-1)
@@ -142,7 +149,10 @@ export function finalizeMarks(
       const beforeUrl = nonEmpty(parts, prevIdx, -1)
       const before = beforeUrl === -1 ? '' : parts[beforeUrl]!
       const literal = before.endsWith('!') || oddBsAt(before, before.length)
-      if ((!literal || partKinds[beforeUrl] === PART_PLAIN) && readsAsLinkLabel(link, link)) {
+      if (
+        (!literal || partKinds[beforeUrl] === PART_PLAIN) &&
+        readsAsLinkLabel(explicitLinkLabel(link), link)
+      ) {
         if (literal) {
           parts[beforeUrl] = `${before.slice(0, -1)}&#${before.charCodeAt(before.length - 1)};`
         }
