@@ -12,6 +12,7 @@ import type { BrowserManager } from '../../guest-lifecycle/manager/browser-manag
 import { onBrowserJavaScriptDialogOpened } from '../../guest-lifecycle/prompts/browser-javascript-dialogs'
 import { runWithRemoteCliPageAdmission } from '../../routing/input-ownership/remote-cli-page-admission'
 import { runWithActionEffects } from '../observation/agent-browser-action-effects'
+import { invalidatePageObservation } from '../../../../shared/speed/observation-stream'
 import { AGENT_BROWSER_CLEANUP_TIMEOUT_MS } from '../session-lifecycle/agent-browser-cleanup-options'
 import { ORCA_TAB_SESSION_PREFIX } from '../session-lifecycle/agent-browser-session-name'
 import type { AgentBrowserSessions } from '../session-lifecycle/agent-browser-sessions'
@@ -54,7 +55,19 @@ export class AgentPageCommands {
     execute: (sessionName: string, target: ResolvedBrowserCommandTarget) => Promise<T>,
     options: EnqueueTargetedCommandOptions = {}
   ): Promise<T> {
-    return this.enqueueTargetedCommand(worktreeId, browserPageId, execute, {
+    const wrapped = async (
+      sessionName: string,
+      target: ResolvedBrowserCommandTarget
+    ): Promise<T> => {
+      try {
+        return await execute(sessionName, target)
+      } finally {
+        if (process.env.ORCA_SPEED_STREAMING === '1') {
+          invalidatePageObservation(target.webContentsId)
+        }
+      }
+    }
+    return this.enqueueTargetedCommand(worktreeId, browserPageId, wrapped, {
       ...options,
       pageAction: true,
       reportEffects: options.reportEffects !== false,

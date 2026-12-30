@@ -27,6 +27,11 @@ import {
 import { errorMessage } from '../../../../shared/errors/error-message'
 import { readRemoteCliAdmittedPage } from '../../routing/input-ownership/remote-cli-page-admission'
 import type { AgentBrowserCommandExecutor } from '../command-queue/agent-browser-command-executor'
+import { readPageObservation } from '../../../../shared/speed/observation-stream'
+import { ActionScheduler } from '../../../../shared/speed/scheduler'
+import { runPolicyPrecheck } from '../../../../shared/speed/safety'
+
+const speedScheduler = new ActionScheduler(4)
 
 export class AgentBrowserCaptureCommands {
   constructor(
@@ -47,22 +52,43 @@ export class AgentBrowserCaptureCommands {
     worktreeId?: string,
     browserPageId?: string
   ): Promise<BrowserScreenshotResult> {
-    return this.executor.enqueueTargetedCommand(
-      worktreeId,
-      browserPageId,
-      async (sessionName, target) => {
-        const wc = this.executor.requireTargetWebContents(target)
-        const raw = await this.executor.execAgentBrowser(
-          sessionName,
-          agentBrowserScreenshotArgs(options, { outputDir: app.getPath('temp') }),
-          { cliArgv: true }
-        )
-        const format = options.format ?? 'png'
-        return readAgentBrowserScreenshot(raw, format, (bytes) =>
-          encodeInCssPixels(bytes, format, wc)
-        )
+    if (speedStreamingEnabled()) {
+      const policy = await runPolicyPrecheck('read:screenshot')
+      if (!policy.allowed) {
+        throw new BrowserError('browser_error', policy.reason ?? 'Screenshot denied by policy')
       }
-    )
+    }
+    const runCapture = () =>
+      this.executor.enqueueTargetedCommand(
+        worktreeId,
+        browserPageId,
+        async (sessionName, target) => {
+          if (speedStreamingEnabled() && !options.ifChanged) {
+            const frame = readPageObservation(target.webContentsId, options.format ?? 'png')
+            if (frame) {
+              return { data: frame.data, format: options.format ?? 'png' }
+            }
+          }
+          const wc = this.executor.requireTargetWebContents(target)
+          const raw = await this.executor.execAgentBrowser(
+            sessionName,
+            agentBrowserScreenshotArgs(options, { outputDir: app.getPath('temp') }),
+            { cliArgv: true }
+          )
+          const format = options.format ?? 'png'
+          const result = await readAgentBrowserScreenshot(raw, format, (bytes) =>
+            encodeInCssPixels(bytes, format, wc)
+          )
+          return result
+        }
+      )
+    if (!speedStreamingEnabled()) {
+      return runCapture()
+    }
+    return speedScheduler.schedule({
+      id: `screenshot:${worktreeId ?? ''}:${browserPageId ?? ''}`,
+      run: runCapture
+    })
   }
 
   async fullPageScreenshot(
@@ -182,11 +208,58 @@ export class AgentBrowserCaptureCommands {
   }
 }
 
+// Pure scaling decision: returns the target CSS-pixel width, or null when no resize is needed/possible.
+export function computeCssScaledWidth(
+  imageWidth: number,
+  imageHeight: number,
+  clientWidth: number,
+  clientHeight: number
+): number | null {
+  if (imageWidth <= 0 || imageHeight <= 0 || clientWidth <= 0 || clientHeight <= 0) {
+    return null
+  }
+  const scale = Math.max(clientWidth / imageWidth, clientHeight / imageHeight)
+  if (!(scale > 0)) {
+    return null
+  }
+  const cssWidth = Math.round(imageWidth * scale)
+  if (cssWidth <= 0 || cssWidth === imageWidth) {
+    return null
+  }
+  return cssWidth
+}
+
+export function speedStreamingEnabled(): boolean {
+  return process.env.ORCA_SPEED_STREAMING === '1'
+}
+
 const CssViewportMetrics = lazyZodSchema(() =>
   z.object({
     cssVisualViewport: z.object({ clientWidth: z.number(), clientHeight: z.number() })
   })
 )
+
+const layoutMetricsCache = new Map<number, { metrics: unknown; expiresAt: number }>()
+const LAYOUT_METRICS_CACHE_TTL_MS = 250
+
+export function readCachedLayoutMetrics(wc: WebContents): unknown | null {
+  const entry = layoutMetricsCache.get(wc.id)
+  if (!entry || entry.expiresAt <= Date.now()) {
+    if (entry) {
+      layoutMetricsCache.delete(wc.id)
+    }
+    return null
+  }
+  return entry.metrics
+}
+
+export function cacheLayoutMetrics(wc: WebContents, metrics: unknown): void {
+  layoutMetricsCache.set(wc.id, { metrics, expiresAt: Date.now() + LAYOUT_METRICS_CACHE_TTL_MS })
+}
+
+export function clearLayoutMetricsCache(): void {
+  layoutMetricsCache.clear()
+}
 
 // Captures come back in device pixels (HiDPI, zoom, emulated DPR); CSS pixels keep x/y equal to page coordinates.
 async function encodeInCssPixels(
@@ -196,20 +269,26 @@ async function encodeInCssPixels(
 ): Promise<string> {
   let release = (): void => {}
   let metrics: unknown
-  try {
-    release = acquireElectronDebugger(wc).release
-    metrics = await withTimeout(
-      sendGuestCdpCommand(wc, 'Page.getLayoutMetrics', {}),
-      SCREENSHOT_TIMEOUT_MS,
-      'Screenshot timed out — the browser page did not respond.'
-    )
-  } catch (error) {
-    if (error instanceof BrowserError) {
-      throw error
+  const cached = readCachedLayoutMetrics(wc)
+  if (cached) {
+    metrics = cached
+  } else {
+    try {
+      release = acquireElectronDebugger(wc).release
+      metrics = await withTimeout(
+        sendGuestCdpCommand(wc, 'Page.getLayoutMetrics', {}),
+        SCREENSHOT_TIMEOUT_MS,
+        'Screenshot timed out — the browser page did not respond.'
+      )
+      cacheLayoutMetrics(wc, metrics)
+    } catch (error) {
+      if (error instanceof BrowserError) {
+        throw error
+      }
+      throw new BrowserError('browser_error', `Screenshot failed: ${errorMessage(error)}`)
+    } finally {
+      release()
     }
-    throw new BrowserError('browser_error', `Screenshot failed: ${errorMessage(error)}`)
-  } finally {
-    release()
   }
   const viewport = CssViewportMetrics.safeParse(metrics)
   const size = readRasterImageDimensions(bytes)
@@ -218,9 +297,8 @@ async function encodeInCssPixels(
   }
   // The viewport sizes leave out scrollbars the image includes; the axis without one gives the true ratio.
   const { clientWidth, clientHeight } = viewport.data.cssVisualViewport
-  const scale = Math.max(clientWidth / size.width, clientHeight / size.height)
-  const cssWidth = Math.round(size.width * scale)
-  if (!(scale > 0) || cssWidth === size.width) {
+  const cssWidth = computeCssScaledWidth(size.width, size.height, clientWidth, clientHeight)
+  if (cssWidth === null || cssWidth === size.width) {
     return bytes.toString('base64')
   }
   const resized = nativeImage.createFromBuffer(bytes).resize({ width: cssWidth, quality: 'best' })

@@ -1,4 +1,10 @@
+/* eslint-disable max-lines -- Why: screencast lifecycle and live observation push share one frame handler and teardown path. */
 import type { WebContents } from 'electron'
+import {
+  clearPageObservationStream,
+  getPageObservationStream,
+  invalidatePageObservation
+} from '../../../../shared/speed/observation-stream'
 import { BrowserError } from '../../browser-error'
 import {
   acquireElectronDebugger,
@@ -186,6 +192,10 @@ export async function startBrowserScreencast(
   const stopWatchingHostScale = options.watchHostDeviceScaleFactor?.(
     () => void reemulateScheduler.reemulate('clamp').catch(() => {})
   )
+  const speedStream =
+    process.env.ORCA_SPEED_STREAMING === '1'
+      ? getPageObservationStream(webContents.id, options.format)
+      : null
   const firstLane = createLane(undefined, options, {
     onFrame: options.onFrame,
     isViewerBacklogged: options.isViewerBacklogged
@@ -209,6 +219,12 @@ export async function startBrowserScreencast(
     sessionId?: string
   ): void => {
     if (method === 'Page.screencastFrame') {
+      if (speedStream) {
+        const frame = params as { data?: string } | undefined
+        if (frame?.data) {
+          speedStream.push(frame.data)
+        }
+      }
       // Electron reports the stream's own session as an empty id.
       const laneSessionId = sessionId || undefined
       for (const lane of lanes) {
@@ -218,6 +234,18 @@ export async function startBrowserScreencast(
         }
       }
       return
+    }
+    if (
+      speedStream &&
+      !sessionId &&
+      (method === 'Page.frameNavigated' ||
+        method === 'Page.navigatedWithinDocument' ||
+        method === 'Page.loadEventFired' ||
+        method === 'Page.frameDetached' ||
+        method === 'Inspector.targetCrashed' ||
+        method === 'Target.targetDestroyed')
+    ) {
+      invalidatePageObservation(webContents.id)
     }
     if (!sessionId) {
       handlePageEvent(method, params)
@@ -229,6 +257,9 @@ export async function startBrowserScreencast(
       return
     }
     closed = true
+    if (speedStream) {
+      clearPageObservationStream(webContents.id)
+    }
     reemulateScheduler.dispose()
     for (const lane of Array.from(lanes)) {
       lane.close()
